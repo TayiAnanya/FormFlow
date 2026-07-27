@@ -7,14 +7,16 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
-defaults:
-  run:
-    working-directory: frontend
-
 jobs:
   smoke:
     timeout-minutes: 60
     runs-on: ubuntu-latest
+    # Playwright lives under frontend/; apply cwd only to this job.
+    # Do NOT set this as a workflow-level default — the notify job has no checkout
+    # and would fail looking for /frontend.
+    defaults:
+      run:
+        working-directory: frontend
     outputs:
       playwright_report_artifact_id: ${{ steps.upload_playwright_report.outputs.artifact-id }}
       failure_history_artifact_id: ${{ steps.upload_failure_history.outputs.artifact-id }}
@@ -77,6 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: smoke
     if: ${{ always() }}
+    # Runs at the repository workspace root (no checkout, no frontend cwd).
     permissions:
       actions: read
       contents: read
@@ -97,7 +100,7 @@ jobs:
         continue-on-error: true
         with:
           name: latest-failures-json
-          path: frontend/automation-history
+          path: automation-history
 
       - name: Resolve latest commit author email
         id: recipient

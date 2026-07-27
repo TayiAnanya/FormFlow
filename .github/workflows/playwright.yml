@@ -7,14 +7,20 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
-defaults:
-  run:
-    working-directory: frontend
-
 jobs:
   smoke:
     timeout-minutes: 60
     runs-on: ubuntu-latest
+    # Playwright lives under frontend/; apply cwd only to this job.
+    # Do NOT set this as a workflow-level default — the notify job has no checkout
+    # and would fail looking for /frontend.
+    defaults:
+      run:
+        working-directory: frontend
+    outputs:
+      playwright_report_artifact_id: ${{ steps.upload_playwright_report.outputs.artifact-id }}
+      failure_history_artifact_id: ${{ steps.upload_failure_history.outputs.artifact-id }}
+      latest_failures_artifact_id: ${{ steps.upload_latest_failures.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,16 +41,253 @@ jobs:
         env:
           CI: true
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+      - id: upload_playwright_report
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
         with:
           name: playwright-report
           path: frontend/playwright-report/
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: ${{ always() && !cancelled() }}
         with:
           name: test-results
           path: frontend/test-results/
           retention-days: 14
+
+      - id: upload_failure_history
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: failure-history-json
+          path: frontend/automation-history/failure-history.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - id: upload_latest_failures
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: latest-failures-json
+          path: frontend/automation-history/latest-failures.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  notify:
+    name: Email Playwright summary
+    runs-on: ubuntu-latest
+    needs: smoke
+    if: ${{ always() }}
+    # Runs at the repository workspace root (no checkout, no frontend cwd).
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # Email configuration:
+      # - SMTP_SERVER / SMTP_PORT / SMTP_USERNAME / SMTP_PASSWORD are required.
+      # - PLAYWRIGHT_EMAIL_FROM is optional; defaults to SMTP_USERNAME when unset.
+      # - PLAYWRIGHT_FALLBACK_EMAIL is used when the latest commit email is missing
+      #   or is a GitHub noreply address.
+      #
+      # Recipient resolution flow:
+      # 1. Read the latest pushed/head commit for this workflow run.
+      # 2. Use the commit author's email when it is a real deliverable address.
+      # 3. If the email is missing or ends with noreply.github.com, fall back to
+      #    PLAYWRIGHT_FALLBACK_EMAIL.
+      - name: Download latest failures artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: latest-failures-json
+          path: automation-history
+
+      - name: Resolve latest commit author email
+        id: recipient
+        uses: actions/github-script@v7
+        env:
+          FALLBACK_EMAIL: ${{ vars.PLAYWRIGHT_FALLBACK_EMAIL || secrets.PLAYWRIGHT_FALLBACK_EMAIL || '' }}
+        with:
+          script: |
+            const sha = context.eventName === 'pull_request'
+              ? context.payload.pull_request?.head?.sha
+              : context.sha;
+
+            const commit = await github.rest.repos.getCommit({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: sha,
+            });
+
+            const commitEmail = commit.data.commit.author?.email || '';
+            const commitName =
+              commit.data.commit.author?.name ||
+              commit.data.author?.login ||
+              'Commit author';
+            const fallbackEmail = process.env.FALLBACK_EMAIL || '';
+            const isUsableCommitEmail =
+              commitEmail &&
+              !/noreply\.github\.com$/i.test(commitEmail);
+            const recipient = isUsableCommitEmail ? commitEmail : fallbackEmail;
+            const shortSha = sha ? sha.slice(0, 7) : '';
+            const branch =
+              context.eventName === 'pull_request'
+                ? context.payload.pull_request?.head?.ref || context.ref.replace('refs/heads/', '')
+                : context.ref.replace('refs/heads/', '');
+
+            core.setOutput('commit_name', commitName);
+            core.setOutput('commit_email', commitEmail);
+            core.setOutput('recipient', recipient);
+            core.setOutput('branch', branch);
+            core.setOutput('short_sha', shortSha);
+            core.setOutput(
+              'recipient_source',
+              isUsableCommitEmail ? 'commit author' : 'fallback'
+            );
+
+      - name: Build email summary
+        id: summary
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const latestPath = path.join(process.cwd(), 'automation-history', 'latest-failures.json');
+          let latest = {
+            executionId: '',
+            date: '',
+            time: '',
+            browser: 'unknown',
+            totalTests: 0,
+            passed: 0,
+            failed: 0,
+            duration: '',
+            failures: [],
+          };
+
+          if (fs.existsSync(latestPath)) {
+            latest = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+          }
+
+          const failures = Array.isArray(latest.failures) ? latest.failures : [];
+          const failureLines = failures.length
+            ? failures.map((failure, index) => {
+                const id = failure.testId ? ` [${failure.testId}]` : '';
+                const error = (failure.errorMessage || '').replace(/\s+/g, ' ').trim();
+                return `${index + 1}. ${failure.module}${id} - ${failure.testName}${error ? ` :: ${error}` : ''}`;
+              })
+            : ['No failed tests.'];
+
+          const summaryHtml = failures.length
+            ? `<ul>${failures
+                .map((failure) => {
+                  const id = failure.testId ? ` <strong>[${escapeHtml(failure.testId)}]</strong>` : '';
+                  const error = escapeHtml((failure.errorMessage || '').replace(/\s+/g, ' ').trim());
+                  return `<li><strong>${escapeHtml(failure.module)}</strong>${id} - ${escapeHtml(failure.testName)}${error ? ` <br/><code>${error}</code>` : ''}</li>`;
+                })
+                .join('')}</ul>`
+            : '<p>No failed tests.</p>';
+
+          const outputs = [
+            ['execution_id', latest.executionId || ''],
+            ['date', latest.date || ''],
+            ['time', latest.time || ''],
+            ['browser', latest.browser || 'unknown'],
+            ['total', String(latest.totalTests ?? 0)],
+            ['passed', String(latest.passed ?? 0)],
+            ['failed', String(latest.failed ?? 0)],
+            ['duration', latest.duration || ''],
+            ['failure_summary_text', failureLines.join('\n')],
+            ['failure_summary_html', summaryHtml],
+            ['failure_table_html', buildFailureTable(failures)],
+          ];
+
+          const outputFile = process.env.GITHUB_OUTPUT;
+          for (const [key, value] of outputs) {
+            fs.appendFileSync(outputFile, `${key}<<__EOF__\n${value}\n__EOF__\n`);
+          }
+
+          function escapeHtml(value) {
+            return String(value)
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;')
+              .replace(/'/g, '&#39;');
+          }
+
+          function buildFailureTable(failures) {
+            if (!failures.length) {
+              return '<p>No failed tests.</p>';
+            }
+
+            const header =
+              '<table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;">' +
+              '<thead><tr><th>Module</th><th>Test ID</th><th>Test Name</th><th>Failure Type</th><th>Error Message</th></tr></thead><tbody>';
+            const rows = failures
+              .map((failure) => {
+                const id = escapeHtml(failure.testId || '');
+                const type = escapeHtml(failure.failureType || 'Unknown');
+                const error = escapeHtml((failure.errorMessage || '').replace(/\s+/g, ' ').trim());
+                return `<tr><td>${escapeHtml(failure.module || '')}</td><td>${id}</td><td>${escapeHtml(failure.testName || '')}</td><td>${type}</td><td>${error}</td></tr>`;
+              })
+              .join('');
+            return `${header}${rows}</tbody></table>`;
+          }
+          EOF
+
+      - name: Send Playwright execution email
+        id: send_email
+        if: ${{ steps.recipient.outputs.recipient != '' }}
+        continue-on-error: true
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: >-
+            [Playwright CI] ${{ needs.smoke.result == 'success' && 'SUCCESS' || 'FAILURE' }}
+            - ${{ github.repository }} - ${{ steps.summary.outputs.browser }}
+          to: ${{ steps.recipient.outputs.recipient }}
+          from: ${{ vars.PLAYWRIGHT_EMAIL_FROM || secrets.PLAYWRIGHT_EMAIL_FROM || secrets.SMTP_USERNAME }}
+          html_body: |
+            <h2>Playwright Execution Summary</h2>
+            <p><strong>Build status:</strong> ${{ needs.smoke.result }}</p>
+            <p><strong>Repository:</strong> ${{ github.repository }}</p>
+            <p><strong>Branch:</strong> ${{ steps.recipient.outputs.branch }}</p>
+            <p><strong>Commit SHA:</strong> ${{ steps.recipient.outputs.short_sha }}</p>
+            <p><strong>Commit author:</strong> ${{ steps.recipient.outputs.commit_name }}</p>
+            <p><strong>Recipient source:</strong> ${{ steps.recipient.outputs.recipient_source }}</p>
+            <p><strong>Execution ID:</strong> ${{ steps.summary.outputs.execution_id }}</p>
+            <p><strong>Date:</strong> ${{ steps.summary.outputs.date }} ${{ steps.summary.outputs.time }}</p>
+            <p><strong>Browser:</strong> ${{ steps.summary.outputs.browser }}</p>
+            <p><strong>Total tests:</strong> ${{ steps.summary.outputs.total }}</p>
+            <p><strong>Passed:</strong> ${{ steps.summary.outputs.passed }}</p>
+            <p><strong>Failed:</strong> ${{ steps.summary.outputs.failed }}</p>
+            <p><strong>Execution duration:</strong> ${{ steps.summary.outputs.duration }}</p>
+            <h3>Failed test summary</h3>
+            ${{ steps.summary.outputs.failure_table_html }}
+            <p><strong>Workflow run:</strong>
+              <a href="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}">Open run</a>
+            </p>
+            <p><strong>Playwright HTML report artifact:</strong>
+              <a href="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ needs.smoke.outputs.playwright_report_artifact_id }}">Open artifact</a>
+            </p>
+            <p><strong>failure-history.json artifact:</strong>
+              <a href="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ needs.smoke.outputs.failure_history_artifact_id }}">Open artifact</a>
+            </p>
+            <p><strong>latest-failures.json artifact:</strong>
+              <a href="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ needs.smoke.outputs.latest_failures_artifact_id }}">Open artifact</a>
+            </p>
+
+      - name: Log email delivery failure
+        if: ${{ steps.send_email.outcome == 'failure' }}
+        run: echo "Playwright summary email failed to send. CI result preserved."
+
+      - name: Log missing recipient configuration
+        if: ${{ steps.recipient.outputs.recipient == '' }}
+        run: |
+          echo "No public commit author email and no PLAYWRIGHT_FALLBACK_EMAIL configured."
+          echo "Set repository variable or secret PLAYWRIGHT_FALLBACK_EMAIL to enable notifications."
